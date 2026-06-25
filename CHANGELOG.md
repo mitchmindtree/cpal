@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Asynchronous stream builders on `DeviceTrait` - `build_input_stream_async`,
+  `build_output_stream_async`, and their `_raw` variants - for backends whose setup is inherently
+  asynchronous (e.g. awaiting a permission prompt). They default to the synchronous behaviour, so
+  existing code is unaffected.
+
 ### Changed
 
 - **CoreAudio**: Bump `objc2-core-foundation` dependency lower bound to 0.3.1.

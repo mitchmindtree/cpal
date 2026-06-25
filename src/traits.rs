@@ -407,6 +407,141 @@ pub trait DeviceTrait: PartialEq + Eq + Hash + Debug + Display {
     where
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static;
+
+    /// Asynchronously create an input stream, awaiting backend setup.
+    ///
+    /// This is the asynchronous counterpart to [`build_input_stream`](Self::build_input_stream).
+    /// It exists for backends whose stream setup is inherently asynchronous - most notably the
+    /// web Audio Worklet backend, where opening a microphone requires awaiting the user's
+    /// `getUserMedia` permission prompt. Awaiting the returned future resolves once the stream is
+    /// fully set up (or has failed to), so setup errors - including a denied permission - surface
+    /// as `Err` rather than via the error callback.
+    ///
+    /// For natively synchronous backends the default implementation returns an already-ready
+    /// future wrapping [`build_input_stream`](Self::build_input_stream), so there is no
+    /// behavioural difference from the synchronous API beyond the `.await`.
+    ///
+    /// See [`build_input_stream`](Self::build_input_stream) for the parameters and errors.
+    fn build_input_stream_async<T, D, E>(
+        &self,
+        config: StreamConfig,
+        mut data_callback: D,
+        error_callback: E,
+        timeout: Option<Duration>,
+    ) -> impl std::future::Future<Output = Result<Self::Stream, Error>>
+    where
+        T: SizedSample,
+        D: FnMut(&[T], &InputCallbackInfo) + Send + 'static,
+        E: FnMut(Error) + Send + 'static,
+    {
+        self.build_input_stream_raw_async(
+            config,
+            T::FORMAT,
+            move |data, info| {
+                data_callback(
+                    data.as_slice()
+                        .expect("host supplied incorrect sample type"),
+                    info,
+                )
+            },
+            error_callback,
+            timeout,
+        )
+    }
+
+    /// Asynchronously create an output stream, awaiting backend setup.
+    ///
+    /// This is the asynchronous counterpart to [`build_output_stream`](Self::build_output_stream);
+    /// see [`build_input_stream_async`](Self::build_input_stream_async) for the rationale. For
+    /// natively synchronous backends the default implementation returns an already-ready future
+    /// wrapping [`build_output_stream`](Self::build_output_stream).
+    ///
+    /// See [`build_output_stream`](Self::build_output_stream) for the parameters and errors.
+    fn build_output_stream_async<T, D, E>(
+        &self,
+        config: StreamConfig,
+        mut data_callback: D,
+        error_callback: E,
+        timeout: Option<Duration>,
+    ) -> impl std::future::Future<Output = Result<Self::Stream, Error>>
+    where
+        T: SizedSample,
+        D: FnMut(&mut [T], &OutputCallbackInfo) + Send + 'static,
+        E: FnMut(Error) + Send + 'static,
+    {
+        self.build_output_stream_raw_async(
+            config,
+            T::FORMAT,
+            move |data, info| {
+                data_callback(
+                    data.as_slice_mut()
+                        .expect("host supplied incorrect sample type"),
+                    info,
+                )
+            },
+            error_callback,
+            timeout,
+        )
+    }
+
+    /// Asynchronously create a dynamically typed input stream, awaiting backend setup.
+    ///
+    /// The raw counterpart to [`build_input_stream_async`](Self::build_input_stream_async), and
+    /// the asynchronous counterpart to [`build_input_stream_raw`](Self::build_input_stream_raw).
+    /// Backends with asynchronous setup (e.g. the web Audio Worklet backend) override this; the
+    /// default implementation returns an already-ready future wrapping
+    /// [`build_input_stream_raw`](Self::build_input_stream_raw).
+    ///
+    /// See [`build_input_stream_raw`](Self::build_input_stream_raw) for the parameters and errors.
+    fn build_input_stream_raw_async<D, E>(
+        &self,
+        config: StreamConfig,
+        sample_format: SampleFormat,
+        data_callback: D,
+        error_callback: E,
+        timeout: Option<Duration>,
+    ) -> impl std::future::Future<Output = Result<Self::Stream, Error>>
+    where
+        D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
+        E: FnMut(Error) + Send + 'static,
+    {
+        std::future::ready(self.build_input_stream_raw(
+            config,
+            sample_format,
+            data_callback,
+            error_callback,
+            timeout,
+        ))
+    }
+
+    /// Asynchronously create a dynamically typed output stream, awaiting backend setup.
+    ///
+    /// The raw counterpart to [`build_output_stream_async`](Self::build_output_stream_async), and
+    /// the asynchronous counterpart to [`build_output_stream_raw`](Self::build_output_stream_raw).
+    /// Backends with asynchronous setup override this; the default implementation returns an
+    /// already-ready future wrapping [`build_output_stream_raw`](Self::build_output_stream_raw).
+    ///
+    /// See [`build_output_stream_raw`](Self::build_output_stream_raw) for the parameters and errors.
+    fn build_output_stream_raw_async<D, E>(
+        &self,
+        config: StreamConfig,
+        sample_format: SampleFormat,
+        data_callback: D,
+        error_callback: E,
+        timeout: Option<Duration>,
+    ) -> impl std::future::Future<Output = Result<Self::Stream, Error>>
+    where
+        D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
+        E: FnMut(Error) + Send + 'static,
+    {
+        std::future::ready(self.build_output_stream_raw(
+            config,
+            sample_format,
+            data_callback,
+            error_callback,
+            timeout,
+        ))
+    }
 }
 
 /// A stream created from [`Device`](DeviceTrait), with methods to control it.

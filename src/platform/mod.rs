@@ -525,6 +525,70 @@ macro_rules! impl_platform_host {
                     )*
                 }
             }
+
+            fn build_input_stream_raw_async<D, E>(
+                &self,
+                config: crate::StreamConfig,
+                sample_format: crate::SampleFormat,
+                data_callback: D,
+                error_callback: E,
+                timeout: Option<std::time::Duration>,
+            ) -> impl std::future::Future<Output = Result<Self::Stream, crate::Error>>
+            where
+                D: FnMut(&crate::Data, &crate::InputCallbackInfo) + Send + 'static,
+                E: FnMut(crate::Error) + Send + 'static,
+            {
+                async move {
+                    match self.0 {
+                        $(
+                            $(#[cfg($feat)])?
+                            DeviceInner::$HostVariant(ref d) => d
+                                .build_input_stream_raw_async(
+                                    config,
+                                    sample_format,
+                                    data_callback,
+                                    error_callback,
+                                    timeout,
+                                )
+                                .await
+                                .map(StreamInner::$HostVariant)
+                                .map(Stream::from),
+                        )*
+                    }
+                }
+            }
+
+            fn build_output_stream_raw_async<D, E>(
+                &self,
+                config: crate::StreamConfig,
+                sample_format: crate::SampleFormat,
+                data_callback: D,
+                error_callback: E,
+                timeout: Option<std::time::Duration>,
+            ) -> impl std::future::Future<Output = Result<Self::Stream, crate::Error>>
+            where
+                D: FnMut(&mut crate::Data, &crate::OutputCallbackInfo) + Send + 'static,
+                E: FnMut(crate::Error) + Send + 'static,
+            {
+                async move {
+                    match self.0 {
+                        $(
+                            $(#[cfg($feat)])?
+                            DeviceInner::$HostVariant(ref d) => d
+                                .build_output_stream_raw_async(
+                                    config,
+                                    sample_format,
+                                    data_callback,
+                                    error_callback,
+                                    timeout,
+                                )
+                                .await
+                                .map(StreamInner::$HostVariant)
+                                .map(Stream::from),
+                        )*
+                    }
+                }
+            }
         }
 
         impl crate::traits::HostTrait for Host {
