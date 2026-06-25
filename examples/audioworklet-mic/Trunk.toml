@@ -1,0 +1,10 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[serve.headers]
+# Cross-origin isolation is required for SharedArrayBuffer, which the atomics-enabled
+# AudioWorklet build relies on.
+"cross-origin-embedder-policy" = "require-corp"
+"cross-origin-opener-policy" = "same-origin"
+"cross-origin-resource-policy" = "same-site"

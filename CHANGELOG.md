@@ -9,10 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Audio Worklet**: microphone input (capture) streams, implemented on the worklet thread via
+  `getUserMedia`. Uses the new asynchronous builders to await the permission prompt.
 - Asynchronous stream builders on `DeviceTrait` - `build_input_stream_async`,
   `build_output_stream_async`, and their `_raw` variants - for backends whose setup is inherently
   asynchronous (e.g. awaiting a permission prompt). They default to the synchronous behaviour, so
   existing code is unaffected.
+- New `audioworklet-mic` example: a live microphone input level meter.
 
 ### Changed
 

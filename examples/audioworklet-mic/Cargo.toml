@@ -1,0 +1,36 @@
+[package]
+name = "audioworklet-mic"
+description = "cpal microphone input level-meter example for WebAssembly on an AudioWorklet"
+version = "0.1.0"
+edition = "2021"
+authors = ["mitchmindtree <mail@mitchellnordine.com>"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+# This makes the compiled code faster and smaller, but it makes compiling slower,
+# so it's only enabled in release mode.
+lto = true
+
+[dependencies]
+cpal = { path = "../..", features = ["wasm-bindgen", "audioworklet"] }
+# `gloo` is a utility crate which improves ergonomics over direct `web-sys` usage.
+gloo = "0.12"
+
+# The `wasm-bindgen` crate provides the bare minimum functionality needed
+# to interact with JavaScript.
+wasm-bindgen = "0.2"
+
+# `getUserMedia` is asynchronous, so the async stream build is driven on the local task queue.
+wasm-bindgen-futures = "0.4"
+
+# The `console_error_panic_hook` crate provides better debugging of panics by
+# logging them with `console.error`.
+console_error_panic_hook = "0.1"
+
+# The `web-sys` crate allows you to interact with the various browser APIs,
+# like the DOM.
+[dependencies.web-sys]
+version = "0.3"
+features = ["console", "MouseEvent"]

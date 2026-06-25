@@ -48,6 +48,13 @@ audioworklet = [
     "web-sys/AudioWorklet",
     "web-sys/AudioWorkletNode",
     "web-sys/AudioWorkletNodeOptions",
+    "web-sys/ChannelCountMode",
+    "web-sys/Navigator",
+    "web-sys/MediaDevices",
+    "web-sys/MediaStream",
+    "web-sys/MediaStreamConstraints",
+    "web-sys/MediaStreamAudioSourceNode",
+    "web-sys/MediaStreamTrack",
 ]
 
 # Support for user-defined custom hosts, devices, and streams

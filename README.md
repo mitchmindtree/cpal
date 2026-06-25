@@ -72,6 +72,27 @@ The `audioworklet` backend additionally requires `-Zbuild-std` with atomics supp
 
 See the [beep example](examples/beep.rs) for selecting the backend at runtime.
 
+## Asynchronous stream building
+
+Some backends set a stream up asynchronously. The notable case is the web Audio Worklet backend:
+opening a microphone goes through the browser's permission-gated, asynchronous `getUserMedia`.
+
+For these, `DeviceTrait` provides `async` counterparts to the stream builders -
+`build_input_stream_async`, `build_output_stream_async`, and their `_raw` variants - alongside the
+synchronous ones. They are entirely optional: existing synchronous code is unaffected, and on
+natively synchronous backends the async builders resolve immediately.
+
+| Backend | `build_*_stream` (synchronous) | `build_*_stream_async` |
+| ------- | ------------------------------ | ---------------------- |
+| ALSA, WASAPI, CoreAudio, AAudio, JACK, PipeWire, PulseAudio, ASIO | Sets the stream up and returns when done (the native behaviour). | Returns an already-ready future wrapping the synchronous result. |
+| Audio Worklet - input | Returns immediately; the `getUserMedia` prompt and worklet setup run in the background, and any failure (including a denied permission) is delivered to the error callback. | Awaits the permission prompt and worklet setup, so a denied permission is returned as `Err` rather than via the error callback. |
+| Audio Worklet - output, Web Audio API - output | Returns immediately; graph/worklet setup runs in the background, with failures delivered to the error callback. | Returns an already-ready future wrapping the synchronous result. |
+
+On WebAssembly the synchronous builders cannot block the single-threaded event loop, so the web
+backends always return immediately and finish setup in the background. Use the `async` builders when
+you need to await setup - e.g. to know when the microphone is live, or to handle a denied permission
+as an `Err`. See the [`audioworklet-mic`](examples/audioworklet-mic) example.
+
 ## Compiling for ASIO
 
 ### Locating the ASIO SDK

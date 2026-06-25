@@ -4,7 +4,9 @@
 //! See the `audioworklet-beep` example for setup instructions.
 
 use std::{
+    cell::RefCell,
     fmt,
+    rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -19,9 +21,9 @@ use crate::{
     host::frames_to_duration,
     traits::{DeviceTrait, HostTrait, StreamTrait},
     BufferSize, ChannelCount, Data, DeviceDescription, DeviceDescriptionBuilder, DeviceDirection,
-    DeviceId, Error, ErrorKind, FrameCount, InputCallbackInfo, OutputCallbackInfo,
-    OutputStreamTimestamp, SampleFormat, SampleRate, StreamConfig, StreamInstant,
-    SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
+    DeviceId, Error, ErrorKind, FrameCount, InputCallbackInfo, InputStreamTimestamp,
+    OutputCallbackInfo, OutputStreamTimestamp, SampleFormat, SampleRate, StreamConfig,
+    StreamInstant, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
 };
 
 mod dependent_module;
@@ -46,6 +48,10 @@ pub struct Stream {
     audio_context: web_sys::AudioContext,
     buffer_size_frames: Arc<AtomicU64>,
     _latency_poller: Option<LatencyPoller>,
+    // Input streams keep their media-graph nodes alive here so the browser does not garbage
+    // collect them mid-capture, and tear them down (stopping the microphone) on drop. Populated
+    // asynchronously once `getUserMedia` resolves; `None` for output streams.
+    _input: Option<Rc<RefCell<Option<InputNodes>>>>,
 }
 
 /// How often the main thread re-reads `outputLatency` to publish it to the worklet.
@@ -92,6 +98,122 @@ fn supported_render_quantum_range(sample_rate: SampleRate) -> SupportedBufferSiz
     }
 }
 
+/// The stream configurations supported by this backend, shared by input and output.
+///
+/// In actuality the number of supported channels cannot be fully known until the browser attempts
+/// to initialize the AudioWorklet.
+fn supported_configs() -> Vec<SupportedStreamConfigRange> {
+    (MIN_CHANNELS..=MAX_CHANNELS)
+        .flat_map(|channels| {
+            crate::COMMON_SAMPLE_RATES
+                .iter()
+                .copied()
+                .filter(|&r| (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&r))
+                .map(move |rate| SupportedStreamConfigRange {
+                    channels,
+                    min_sample_rate: rate,
+                    max_sample_rate: rate,
+                    buffer_size: supported_render_quantum_range(rate),
+                    sample_format: SUPPORTED_SAMPLE_FORMAT,
+                })
+        })
+        .collect()
+}
+
+/// The default stream configuration, shared by input and output.
+fn default_config() -> Result<SupportedStreamConfig, Error> {
+    let range = supported_configs()
+        .into_iter()
+        .max_by(|a, b| a.cmp_default_heuristics(b))
+        .ok_or_else(|| {
+            Error::with_message(ErrorKind::UnsupportedConfig, "No supported configuration")
+        })?;
+    Ok(range
+        .try_with_standard_sample_rate()
+        .unwrap_or_else(|| range.with_max_sample_rate()))
+}
+
+/// Validate the parts of a stream config this backend can check up front (shared by input/output).
+fn check_stream_config(config: &StreamConfig, sample_format: SampleFormat) -> Result<(), Error> {
+    crate::validate_stream_config(config)?;
+    if config.channels > MAX_CHANNELS {
+        return Err(Error::with_message(
+            ErrorKind::UnsupportedConfig,
+            format!(
+                "Channel count {} exceeds the maximum of {MAX_CHANNELS}",
+                config.channels
+            ),
+        ));
+    }
+    if sample_format != SUPPORTED_SAMPLE_FORMAT {
+        return Err(Error::with_message(
+            ErrorKind::UnsupportedConfig,
+            format!(
+                "Sample format {sample_format} is not supported; required format is {SUPPORTED_SAMPLE_FORMAT}"
+            ),
+        ));
+    }
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&config.sample_rate) {
+        return Err(Error::with_message(
+            ErrorKind::UnsupportedConfig,
+            format!(
+                "Sample rate {} Hz is not in the supported range {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE} Hz",
+                config.sample_rate
+            ),
+        ));
+    }
+    if let BufferSize::Fixed(n) = config.buffer_size {
+        if let SupportedBufferSize::Range { min, max } =
+            supported_render_quantum_range(config.sample_rate)
+        {
+            if !(min..=max).contains(&n) {
+                return Err(Error::with_message(
+                    ErrorKind::UnsupportedConfig,
+                    format!(
+                        "Buffer size {n} is not in the supported render quantum range {min}..={max}"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Create an [`AudioContext`](web_sys::AudioContext) configured for `config`, returning it together
+/// with the initial render quantum (frames per callback) the browser selected.
+fn create_audio_context(config: &StreamConfig) -> Result<(web_sys::AudioContext, u64), Error> {
+    let stream_opts = web_sys::AudioContextOptions::new();
+    stream_opts.set_sample_rate(config.sample_rate as f32);
+    if let BufferSize::Fixed(n) = config.buffer_size {
+        let _ = js_sys::Reflect::set(
+            stream_opts.as_ref(),
+            &JsValue::from_str("renderSizeHint"),
+            &JsValue::from_f64(n as f64),
+        );
+    }
+
+    let audio_context =
+        web_sys::AudioContext::new_with_context_options(&stream_opts).map_err(|_| {
+            Error::with_message(
+                ErrorKind::UnsupportedConfig,
+                "Failed to create audio context",
+            )
+        })?;
+
+    // Chrome rounds renderSizeHint to a power of two; read back the actual quantum.
+    let actual_render_quantum =
+        js_sys::Reflect::get(audio_context.as_ref(), &JsValue::from("renderQuantumSize"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map(|v| v as u64);
+    let initial_quantum = actual_render_quantum.unwrap_or(match config.buffer_size {
+        BufferSize::Fixed(n) => n as u64,
+        BufferSize::Default => DEFAULT_RENDER_SIZE,
+    });
+
+    Ok((audio_context, initial_quantum))
+}
+
 impl Host {
     pub fn new() -> Result<Self, Error> {
         if Self::is_available() {
@@ -131,8 +253,11 @@ impl HostTrait for Host {
     }
 
     fn default_input_device(&self) -> Option<Self::Device> {
-        // TODO
-        None
+        if Self::is_available() {
+            Some(Device)
+        } else {
+            None
+        }
     }
 
     fn default_output_device(&self) -> Option<Self::Device> {
@@ -157,7 +282,7 @@ impl DeviceTrait for Device {
 
     fn description(&self) -> Result<DeviceDescription, Error> {
         Ok(DeviceDescriptionBuilder::new("Default Device")
-            .direction(DeviceDirection::Output)
+            .direction(DeviceDirection::Duplex)
             .build())
     }
 
@@ -169,72 +294,77 @@ impl DeviceTrait for Device {
     }
 
     fn supported_input_configs(&self) -> Result<Self::SupportedInputConfigs, Error> {
-        // TODO
-        Ok(Vec::new().into_iter())
+        Ok(supported_configs().into_iter())
     }
 
     fn supported_output_configs(&self) -> Result<Self::SupportedOutputConfigs, Error> {
-        // In actuality the number of supported channels cannot be fully known until
-        // the browser attempts to initialized the AudioWorklet.
-
-        let configs: Vec<_> = (MIN_CHANNELS..=MAX_CHANNELS)
-            .flat_map(|channels| {
-                crate::COMMON_SAMPLE_RATES
-                    .iter()
-                    .copied()
-                    .filter(|&r| (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&r))
-                    .map(move |rate| SupportedStreamConfigRange {
-                        channels,
-                        min_sample_rate: rate,
-                        max_sample_rate: rate,
-                        buffer_size: supported_render_quantum_range(rate),
-                        sample_format: SUPPORTED_SAMPLE_FORMAT,
-                    })
-            })
-            .collect();
-        Ok(configs.into_iter())
+        Ok(supported_configs().into_iter())
     }
 
     fn default_input_config(&self) -> Result<SupportedStreamConfig, Error> {
-        Err(Error::with_message(
-            ErrorKind::UnsupportedOperation,
-            "Device does not support input",
-        ))
+        default_config()
     }
 
     fn default_output_config(&self) -> Result<SupportedStreamConfig, Error> {
-        let range = self
-            .supported_output_configs()?
-            .max_by(|a, b| a.cmp_default_heuristics(b))
-            .ok_or_else(|| {
-                Error::with_message(
-                    ErrorKind::UnsupportedConfig,
-                    "No supported output configuration",
-                )
-            })?;
-        let config = range
-            .try_with_standard_sample_rate()
-            .unwrap_or_else(|| range.with_max_sample_rate());
-
-        Ok(config)
+        default_config()
     }
 
+    /// Create an input (microphone) stream.
+    ///
+    /// # Async completion
+    ///
+    /// Microphone access goes through `getUserMedia`, which is asynchronous and prompts the user
+    /// for permission. Like [`build_output_stream_raw`](Self::build_output_stream_raw), this
+    /// returns `Ok` synchronously once the [`AudioContext`](web_sys::AudioContext) is created and
+    /// runs the rest of setup - the permission prompt, source node, and worklet - in the
+    /// background via [`wasm_bindgen_futures::spawn_local`]. A setup failure, including a denied
+    /// permission, is delivered to `error_callback`. To instead await setup and receive such
+    /// errors as `Err`, use [`build_input_stream_raw_async`](Self::build_input_stream_raw_async).
     fn build_input_stream_raw<D, E>(
         &self,
-        _config: StreamConfig,
-        _sample_format: SampleFormat,
-        _data_callback: D,
-        _error_callback: E,
+        config: StreamConfig,
+        sample_format: SampleFormat,
+        data_callback: D,
+        mut error_callback: E,
         _timeout: Option<Duration>,
     ) -> Result<Self::Stream, Error>
     where
         D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
-        Err(Error::with_message(
-            ErrorKind::UnsupportedOperation,
-            "Device does not support input",
-        ))
+        let (stream, setup) = prepare_input_stream(config, sample_format, data_callback)?;
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(err) = setup.await {
+                error_callback(err);
+            }
+        });
+        Ok(stream)
+    }
+
+    /// Create an input (microphone) stream, awaiting setup.
+    ///
+    /// Unlike [`build_input_stream_raw`](Self::build_input_stream_raw), the returned future
+    /// resolves only once `getUserMedia` and the worklet have been set up, so setup errors -
+    /// including a denied permission prompt - are returned as `Err` rather than delivered to
+    /// `error_callback` (which is therefore unused here).
+    fn build_input_stream_raw_async<D, E>(
+        &self,
+        config: StreamConfig,
+        sample_format: SampleFormat,
+        data_callback: D,
+        _error_callback: E,
+        _timeout: Option<Duration>,
+    ) -> impl std::future::Future<Output = Result<Self::Stream, Error>>
+    where
+        D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
+        E: FnMut(Error) + Send + 'static,
+    {
+        let prepared = prepare_input_stream(config, sample_format, data_callback);
+        async move {
+            let (stream, setup) = prepared?;
+            setup.await?;
+            Ok(stream)
+        }
     }
 
     /// Create an output stream.
@@ -262,79 +392,13 @@ impl DeviceTrait for Device {
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
-        crate::validate_stream_config(&config)?;
+        check_stream_config(&config, sample_format)?;
         // Keep `playback` monotonic: the polled outputLatency can drop when the
         // page calls `setSinkId()` to switch output devices, pulling `playback` backward.
         let mut data_callback = crate::host::monotonic_output_callback(data_callback);
-        if config.channels > MAX_CHANNELS {
-            return Err(Error::with_message(
-                ErrorKind::UnsupportedConfig,
-                format!(
-                    "Channel count {} exceeds the maximum of {MAX_CHANNELS}",
-                    config.channels
-                ),
-            ));
-        }
-        if sample_format != SUPPORTED_SAMPLE_FORMAT {
-            return Err(Error::with_message(
-                ErrorKind::UnsupportedConfig,
-                format!(
-                    "Sample format {sample_format} is not supported; required format is {SUPPORTED_SAMPLE_FORMAT}"
-                ),
-            ));
-        }
-        if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&config.sample_rate) {
-            return Err(Error::with_message(
-                ErrorKind::UnsupportedConfig,
-                format!(
-                    "Sample rate {} Hz is not in the supported range {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE} Hz",
-                    config.sample_rate
-                ),
-            ));
-        }
 
-        if let BufferSize::Fixed(n) = config.buffer_size {
-            if let SupportedBufferSize::Range { min, max } =
-                supported_render_quantum_range(config.sample_rate)
-            {
-                if !(min..=max).contains(&n) {
-                    return Err(Error::with_message(
-                        ErrorKind::UnsupportedConfig,
-                        format!(
-                            "Buffer size {n} is not in the supported render quantum range {min}..={max}"
-                        ),
-                    ));
-                }
-            }
-        }
-
-        let stream_opts = web_sys::AudioContextOptions::new();
-        stream_opts.set_sample_rate(config.sample_rate as f32);
-        if let BufferSize::Fixed(n) = config.buffer_size {
-            let _ = js_sys::Reflect::set(
-                stream_opts.as_ref(),
-                &JsValue::from_str("renderSizeHint"),
-                &JsValue::from_f64(n as f64),
-            );
-        }
-
-        let audio_context =
-            web_sys::AudioContext::new_with_context_options(&stream_opts).map_err(|_| {
-                Error::with_message(
-                    ErrorKind::UnsupportedConfig,
-                    "Failed to create audio context",
-                )
-            })?;
-
+        let (audio_context, initial_quantum) = create_audio_context(&config)?;
         let destination = audio_context.destination();
-
-        // Chrome rounds renderSizeHint to a power of two; read back the actual quantum.
-        let actual_render_quantum =
-            js_sys::Reflect::get(audio_context.as_ref(), &JsValue::from("renderQuantumSize"))
-                .ok()
-                .and_then(|v| v.as_f64())
-                .map(|v| v as u64);
-
         if config.channels as u32 > destination.max_channel_count() {
             return Err(Error::with_message(
                 ErrorKind::UnsupportedConfig,
@@ -347,10 +411,6 @@ impl DeviceTrait for Device {
         }
         destination.set_channel_count(config.channels as u32);
 
-        let initial_quantum = actual_render_quantum.unwrap_or(match config.buffer_size {
-            BufferSize::Fixed(n) => n as u64,
-            BufferSize::Default => DEFAULT_RENDER_SIZE,
-        });
         let buffer_size_frames = Arc::new(AtomicU64::new(initial_quantum));
         let buffer_size_frames_cb = buffer_size_frames.clone();
         // The worklet realm cannot read AudioContext properties, so share the value via an atomic.
@@ -441,6 +501,7 @@ impl DeviceTrait for Device {
             audio_context,
             buffer_size_frames,
             _latency_poller: latency_poller,
+            _input: None,
         })
     }
 }
@@ -596,5 +657,245 @@ fn total_latency_nanos(ctx: &web_sys::AudioContext) -> u64 {
         (secs * 1_000_000_000.0).round() as u64
     } else {
         0
+    }
+}
+
+/// Synchronously create the input [`Stream`] together with a future that performs the
+/// asynchronous, permission-gated `getUserMedia` + worklet setup and populates the stream's node
+/// holder. Shared by the synchronous (fire-and-forget) and asynchronous build paths.
+fn prepare_input_stream<D>(
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    data_callback: D,
+) -> Result<(Stream, impl std::future::Future<Output = Result<(), Error>>), Error>
+where
+    D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
+{
+    check_stream_config(&config, sample_format)?;
+    // Keep `capture` monotonic across any latency changes.
+    let mut data_callback = crate::host::monotonic_input_callback(data_callback);
+
+    let (audio_context, initial_quantum) = create_audio_context(&config)?;
+    let buffer_size_frames = Arc::new(AtomicU64::new(initial_quantum));
+    let buffer_size_frames_cb = buffer_size_frames.clone();
+    // `baseLatency` approximates the capture-to-callback delay. Unlike output there is no
+    // `outputLatency` analogue exposed for input, so we read it once at setup.
+    let latency_nanos = total_latency_nanos(&audio_context);
+    let channels = config.channels;
+
+    let nodes: Rc<RefCell<Option<InputNodes>>> = Rc::new(RefCell::new(None));
+    let setup_nodes = nodes.clone();
+    let ctx = audio_context.clone();
+
+    let setup = async move {
+        let window = web_sys::window()
+            .ok_or_else(|| Error::with_message(ErrorKind::BackendError, "no window available"))?;
+        let media_devices = window.navigator().media_devices().map_err(|_| {
+            Error::with_message(ErrorKind::BackendError, "MediaDevices is unavailable")
+        })?;
+        let constraints = web_sys::MediaStreamConstraints::new();
+        constraints.set_audio_bool(true);
+        let promise = media_devices
+            .get_user_media_with_constraints(&constraints)
+            .map_err(|_| {
+                Error::with_message(ErrorKind::BackendError, "getUserMedia call failed")
+            })?;
+        let media_stream: web_sys::MediaStream = wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .map_err(map_get_user_media_error)?
+            .dyn_into()
+            .map_err(|_| {
+                Error::with_message(
+                    ErrorKind::BackendError,
+                    "getUserMedia did not return a MediaStream",
+                )
+            })?;
+
+        let source = ctx.create_media_stream_source(&media_stream).map_err(|_| {
+            Error::with_message(ErrorKind::BackendError, "createMediaStreamSource failed")
+        })?;
+
+        let mod_url = dependent_module!("worklet.js").map_err(|_| {
+            Error::with_message(ErrorKind::BackendError, "failed to load worklet module")
+        })?;
+        wasm_bindgen_futures::JsFuture::from(
+            ctx.audio_worklet()
+                .map_err(|_| {
+                    Error::with_message(ErrorKind::BackendError, "AudioWorklet is unavailable")
+                })?
+                .add_module(&mod_url)
+                .map_err(|_| Error::with_message(ErrorKind::BackendError, "addModule failed"))?,
+        )
+        .await
+        .map_err(|_| {
+            Error::with_message(ErrorKind::BackendError, "failed to add worklet module")
+        })?;
+
+        let options = web_sys::AudioWorkletNodeOptions::new();
+        options.set_number_of_inputs(1);
+        // A zero-output "sink" node is still pulled by the graph because it has a connected input,
+        // so it needs no connection to the destination. (If a browser ever fails to pull it, route
+        // it to the destination through a muted GainNode instead.)
+        options.set_number_of_outputs(0);
+        // Mix the captured signal to exactly `config.channels` so the callback always receives that
+        // many channels regardless of the microphone's own channel count.
+        options.set_channel_count(channels as u32);
+        options.set_channel_count_mode(web_sys::ChannelCountMode::Explicit);
+        options.set_processor_options(Some(&js_sys::Array::of3(
+            &wasm_bindgen::module(),
+            &wasm_bindgen::memory(),
+            &WasmAudioInputProcessor::new(Box::new(
+                move |interleaved_data: &[f32], frame_size, sample_rate, now| {
+                    buffer_size_frames_cb.store(frame_size as u64, Ordering::Relaxed);
+                    let data = interleaved_data.as_ptr() as *mut ();
+                    let data =
+                        unsafe { Data::from_parts(data, interleaved_data.len(), sample_format) };
+
+                    let callback = StreamInstant::from_secs_f64(now);
+                    let buffer_duration = frames_to_duration(frame_size as FrameCount, sample_rate);
+                    let latency = Duration::from_nanos(latency_nanos);
+                    // The frames were captured `buffer_duration + latency` before this callback.
+                    let capture = callback
+                        .checked_sub(buffer_duration + latency)
+                        .unwrap_or(callback);
+                    let timestamp = InputStreamTimestamp { callback, capture };
+                    let info = InputCallbackInfo { timestamp };
+                    data_callback(&data, &info);
+                },
+            ))
+            .pack()
+            .into(),
+        )));
+        // This name 'CpalInputProcessor' must match the name registered in worklet.js.
+        let node =
+            web_sys::AudioWorkletNode::new_with_options(&ctx, "CpalInputProcessor", &options)
+                .map_err(|_| {
+                    Error::with_message(
+                        ErrorKind::BackendError,
+                        "failed to create AudioWorkletNode",
+                    )
+                })?;
+        source.connect_with_audio_node(&node).map_err(|_| {
+            Error::with_message(ErrorKind::BackendError, "failed to connect input nodes")
+        })?;
+
+        *setup_nodes.borrow_mut() = Some(InputNodes {
+            media_stream,
+            _source: source,
+            _node: node,
+        });
+        Ok(())
+    };
+
+    let stream = Stream {
+        audio_context,
+        buffer_size_frames,
+        _latency_poller: None,
+        _input: Some(nodes),
+    };
+    Ok((stream, setup))
+}
+
+/// Map a `getUserMedia` rejection (a `DOMException`) to an [`Error`] with a meaningful kind.
+fn map_get_user_media_error(err: JsValue) -> Error {
+    let field = |key: &str| {
+        js_sys::Reflect::get(&err, &JsValue::from_str(key))
+            .ok()
+            .and_then(|v| v.as_string())
+    };
+    let name = field("name").unwrap_or_default();
+    let message = field("message").unwrap_or_else(|| "getUserMedia failed".to_string());
+    let kind = match name.as_str() {
+        "NotAllowedError" | "SecurityError" => ErrorKind::PermissionDenied,
+        "NotFoundError" | "OverconstrainedError" => ErrorKind::DeviceNotAvailable,
+        "NotReadableError" => ErrorKind::DeviceBusy,
+        _ => ErrorKind::BackendError,
+    };
+    Error::with_message(kind, message)
+}
+
+/// Web Audio graph nodes backing an input stream. Held by the [`Stream`] so the browser does not
+/// garbage-collect them mid-capture, and dropped - stopping the microphone - with the stream.
+struct InputNodes {
+    media_stream: web_sys::MediaStream,
+    _source: web_sys::MediaStreamAudioSourceNode,
+    _node: web_sys::AudioWorkletNode,
+}
+
+impl Drop for InputNodes {
+    fn drop(&mut self) {
+        // Stop the capture tracks so the browser releases the microphone and clears the recording
+        // indicator.
+        let tracks = self.media_stream.get_tracks();
+        for i in 0..tracks.length() {
+            if let Ok(track) = tracks.get(i).dyn_into::<web_sys::MediaStreamTrack>() {
+                track.stop();
+            }
+        }
+    }
+}
+
+type InputProcessorCallback = Box<dyn FnMut(&[f32], u32, u32, f64)>;
+
+/// The input counterpart to [`WasmAudioProcessor`]. The worklet writes interleaved captured frames
+/// into the shared scratch buffer (sized via [`input_ptr`](Self::input_ptr)) and then calls
+/// [`process_input`](Self::process_input) to hand them to Rust.
+#[wasm_bindgen]
+pub struct WasmAudioInputProcessor {
+    interleaved_buffer: Vec<f32>,
+    callback: InputProcessorCallback,
+}
+
+impl WasmAudioInputProcessor {
+    pub fn new(callback: InputProcessorCallback) -> Self {
+        Self {
+            interleaved_buffer: Vec::new(),
+            callback,
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl WasmAudioInputProcessor {
+    /// Resize the shared scratch buffer to hold `channels * frame_size` interleaved samples and
+    /// return a pointer to it for the worklet to write the captured frames into.
+    pub fn input_ptr(&mut self, channels: u32, frame_size: u32) -> u32 {
+        let len = channels as usize * frame_size as usize;
+        if self.interleaved_buffer.len() < len {
+            self.interleaved_buffer.resize(len, 0.0);
+        }
+        self.interleaved_buffer.as_mut_ptr() as u32
+    }
+
+    /// Hand the interleaved frames - written to the [`input_ptr`](Self::input_ptr) buffer by the
+    /// worklet - to the user callback.
+    pub fn process_input(
+        &mut self,
+        channels: u32,
+        frame_size: u32,
+        sample_rate: u32,
+        current_time: f64,
+    ) {
+        let len = channels as usize * frame_size as usize;
+        (self.callback)(
+            &self.interleaved_buffer[..len],
+            frame_size,
+            sample_rate,
+            current_time,
+        );
+    }
+
+    /// Converts this processor into a raw pointer (as `usize`) for transfer into the worklet realm.
+    /// The returned pointer must be passed to [`unpack`](Self::unpack) exactly once.
+    pub fn pack(self) -> usize {
+        Box::into_raw(Box::new(self)) as usize
+    }
+
+    /// # Safety
+    ///
+    /// The `val` parameter must be a value previously returned by [`pack`](Self::pack) that has not
+    /// already been unpacked. Using an invalid or already-consumed pointer is undefined behavior.
+    pub unsafe fn unpack(val: usize) -> Self {
+        *Box::from_raw(val as *mut _)
     }
 }

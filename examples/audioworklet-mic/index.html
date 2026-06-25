@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <meta charset="UTF-8">
+  <title>cpal AudioWorklet microphone input example</title>
+</head>
+
+<body>
+  <p>
+    <input id="start" type="button" value="start" />
+    <input id="stop" type="button" value="stop" />
+  </p>
+  <p>Microphone input level (speak to see it move):</p>
+  <div style="width: 320px; height: 24px; border: 1px solid #888; background: #eee;">
+    <div id="bar" style="height: 100%; width: 0%; background: #3a3;"></div>
+  </div>
+  <p id="db">-inf dBFS</p>
+</body>
+
+</html>
